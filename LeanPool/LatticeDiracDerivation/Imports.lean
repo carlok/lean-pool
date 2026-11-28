@@ -1,0 +1,95 @@
+/-
+Copyright (c) 2026 Lean Pool contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Lean Pool contributors
+-/
+module  -- shake: keep-all --deprecated_module: ignore
+
+-- Generated project imports; run `lake exe mk_all`.
+public import LeanPool.LatticeDiracDerivation
+public import LeanPool.LatticeDiracDerivation.C19Geometry
+public import LeanPool.LatticeDiracDerivation.ExteriorArea
+public import LeanPool.LatticeDiracDerivation.Foundation
+public import LeanPool.LatticeDiracDerivation.NativeAction
+public import LeanPool.LatticeDiracDerivation.V2
+public import LeanPool.LatticeDiracDerivation.V2.C19Fourier
+public import LeanPool.LatticeDiracDerivation.V2.C19PlaneWave
+public import LeanPool.LatticeDiracDerivation.V2.C19SpectralReadout
+public import LeanPool.LatticeDiracDerivation.V2.CanonicalSpectralExactChain
+public import LeanPool.LatticeDiracDerivation.V2.CanonicalSpectralReadout
+public import LeanPool.LatticeDiracDerivation.V2.CompleteFreeDirac
+public import LeanPool.LatticeDiracDerivation.V2.ContinuumDiracOperators
+public import LeanPool.LatticeDiracDerivation.V2.CovariantFreeDirac
+public import LeanPool.LatticeDiracDerivation.V2.CubicalClifford
+public import LeanPool.LatticeDiracDerivation.V2.CubicalPhaseAlgebra
+public import LeanPool.LatticeDiracDerivation.V2.CubicalPhaseCharacterization
+public import LeanPool.LatticeDiracDerivation.V2.CubicalSpinorBlocks
+public import LeanPool.LatticeDiracDerivation.V2.FiniteFramePairing
+public import LeanPool.LatticeDiracDerivation.V2.FinitePeriodicCharacters
+public import LeanPool.LatticeDiracDerivation.V2.FinitePeriodicFourierBasis
+public import LeanPool.LatticeDiracDerivation.V2.FinitePeriodicSector
+public import LeanPool.LatticeDiracDerivation.V2.FinitePeriodicTangent
+public import LeanPool.LatticeDiracDerivation.V2.FirstPrinciplesFreeDirac
+public import LeanPool.LatticeDiracDerivation.V2.FlavorClassification
+public import LeanPool.LatticeDiracDerivation.V2.LorentzSpin
+public import LeanPool.LatticeDiracDerivation.V2.NativeC19CliffordRoot
+public import LeanPool.LatticeDiracDerivation.V2.NativeCubicalCompression
+public import LeanPool.LatticeDiracDerivation.V2.NativePhaseCharge
+public import LeanPool.LatticeDiracDerivation.V2.NativePhaseReadout
+public import LeanPool.LatticeDiracDerivation.V2.NativeVariation
+public import LeanPool.LatticeDiracDerivation.V2.PositionSpaceFreeDirac
+public import LeanPool.LatticeDiracDerivation.V2.PositiveFrequencyCurrentBridge
+public import LeanPool.LatticeDiracDerivation.V2.PositiveFrequencyEmbedding
+public import LeanPool.LatticeDiracDerivation.V2.PositiveFrequencyPacketBridge
+public import LeanPool.LatticeDiracDerivation.V2.PositiveFrequencyPacketScope
+public import LeanPool.LatticeDiracDerivation.V2.ReadoutCharacterization
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumCurrentBridge
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumDiscreteTime
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumEulerLagrange
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumPhase
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumTangent
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumVerletDispersion
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumVerletStability
+public import LeanPool.LatticeDiracDerivation.V2.UniformVacuumVerletTime
+public import LeanPool.LatticeDiracDerivation.V32BrillouinZoneAudit
+public import LeanPool.LatticeDiracDerivation.V32CenteredStepTransport
+public import LeanPool.LatticeDiracDerivation.V32CompleteFreeFermion
+public import LeanPool.LatticeDiracDerivation.V32ContinuumOperatorConvergence
+public import LeanPool.LatticeDiracDerivation.V32CopyClassification
+public import LeanPool.LatticeDiracDerivation.V32DiscreteSymmetries
+public import LeanPool.LatticeDiracDerivation.V32FiniteLorentz
+public import LeanPool.LatticeDiracDerivation.V32FrameworkLock
+public import LeanPool.LatticeDiracDerivation.V32GlobalSpectrum
+public import LeanPool.LatticeDiracDerivation.V32IrreducibleParticle
+public import LeanPool.LatticeDiracDerivation.V32LatticeArtifacts
+public import LeanPool.LatticeDiracDerivation.V32NonrelativisticLimit
+public import LeanPool.LatticeDiracDerivation.V32PacketBenchmarks
+public import LeanPool.LatticeDiracDerivation.V32Robustness
+public import LeanPool.LatticeDiracDerivation.V32ScaleIdentifiability
+public import LeanPool.LatticeDiracDerivation.V32SpectralProjectors
+public import LeanPool.LatticeDiracDerivation.V32TransportObservables
+public import LeanPool.LatticeDiracDerivation.V33BilinearObservables
+public import LeanPool.LatticeDiracDerivation.V33CompleteFreeSpinor
+public import LeanPool.LatticeDiracDerivation.V33FrameworkLock
+public import LeanPool.LatticeDiracDerivation.V33FreePropagator
+public import LeanPool.LatticeDiracDerivation.V33GordonIdentity
+public import LeanPool.LatticeDiracDerivation.V33Helicity
+public import LeanPool.LatticeDiracDerivation.V33ProjectedSpinors
+public import LeanPool.LatticeDiracDerivation.V33ScopeAudit
+public import LeanPool.LatticeDiracDerivation.V33SpinSums
+public import LeanPool.LatticeDiracDerivation.V33SpinorBasis
+public import LeanPool.LatticeDiracDerivation.V34CompleteCovariantFreeSpinor
+public import LeanPool.LatticeDiracDerivation.V34CovariantSpinSums
+public import LeanPool.LatticeDiracDerivation.V34CovariantSpinors
+public import LeanPool.LatticeDiracDerivation.V34MomentumHelicity
+public import LeanPool.LatticeDiracDerivation.V34NonforwardGordon
+public import LeanPool.LatticeDiracDerivation.V34PropagatorResidues
+public import LeanPool.LatticeDiracDerivation.V34SpinorSectorBasis
+public import LeanPool.LatticeDiracDerivation.V35AntiparticleResidueClosure
+public import LeanPool.LatticeDiracDerivation.V35BilinearCliffordClosure
+public import LeanPool.LatticeDiracDerivation.V35CompleteBilinears
+public import LeanPool.LatticeDiracDerivation.V35CompleteCovariantObservables
+public import LeanPool.LatticeDiracDerivation.V35CovariantSolutionTransport
+public import LeanPool.LatticeDiracDerivation.V35FrameworkAndGapLock
+public import LeanPool.LatticeDiracDerivation.V35GeneratedLorentzTransformations
+public import LeanPool.LatticeDiracDerivation.V35MovingSpinInvariant

@@ -1,0 +1,1264 @@
+/-
+Copyright (c) 2026 Dawid Trela and OpenAI. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: Dawid Trela, OpenAI
+-/
+module
+
+public import LeanPool.MovingSofa.Development.Geometry.Foundations.AreaCertificateInputs
+public import LeanPool.MovingSofa.GerverSofa.KernelOnly.PartE.FastIntervals
+
+/-!
+# Fixed-point arithmetic for Gerver cell rejection
+
+Use the existing scaled integer intervals to evaluate the degree-ten
+trigonometric bounds and the two residual formulas. Every rounded product
+is enclosed at the same grid scale. A strict sign for one of these wider
+residuals certifies the original rational test. An inconclusive sign is
+checked with the sparse exact evaluator.
+-/
+
+@[expose] public section
+
+namespace GerverSofa.PartE.FixedPointResiduals
+
+open LeanCert.Core IntervalRat GerverSofa.PartALeanCert MovingSofa.GerverAreaCert
+
+private structure Covers (outer inner : IntervalRat) : Prop where
+  lower : outer.lo ≤ inner.lo
+  upper : inner.hi ≤ outer.hi
+
+private theorem Covers.refl (interval : IntervalRat) : Covers interval interval :=
+  ⟨le_rfl, le_rfl⟩
+
+private theorem Covers.endpoints {outer inner : IntervalRat} (covered : Covers outer inner) :
+    (inner.lo : ℝ) ∈ outer ∧ (inner.hi : ℝ) ∈ outer := by
+  rw [IntervalRat.mem_def, IntervalRat.mem_def]
+  exact ⟨⟨by exact_mod_cast covered.lower, by exact_mod_cast inner.le.trans covered.upper⟩,
+    ⟨by exact_mod_cast covered.lower.trans inner.le, by exact_mod_cast covered.upper⟩⟩
+
+private theorem Covers.mul {outerLeft outerRight innerLeft innerRight : IntervalRat}
+    (left : Covers outerLeft innerLeft) (right : Covers outerRight innerRight) :
+    Covers (outerLeft.mul outerRight) (innerLeft.mul innerRight) := by
+  have ⟨leftLo, leftHi⟩ := left.endpoints
+  have ⟨rightLo, rightHi⟩ := right.endpoints
+  have ll := IntervalRat.mem_mul leftLo rightLo
+  have lh := IntervalRat.mem_mul leftLo rightHi
+  have hl := IntervalRat.mem_mul leftHi rightLo
+  have hh := IntervalRat.mem_mul leftHi rightHi
+  simp only [IntervalRat.mem_def, ← Rat.cast_mul] at ll lh hl hh
+  constructor
+  · simp only [IntervalRat.mul, IntervalRat.min4, le_min_iff]
+    exact ⟨⟨by exact_mod_cast ll.1, by exact_mod_cast lh.1⟩,
+      ⟨by exact_mod_cast hl.1, by exact_mod_cast hh.1⟩⟩
+  · simp only [IntervalRat.mul, IntervalRat.max4, max_le_iff]
+    exact ⟨⟨by exact_mod_cast ll.2, by exact_mod_cast lh.2⟩,
+      ⟨by exact_mod_cast hl.2, by exact_mod_cast hh.2⟩⟩
+
+private theorem scale_pos : (0 : ℚ) < (M : ℚ) := by norm_num [M]
+
+/-- Round a rational down in grid units by dividing its scaled numerator. -/
+def gridFloor (value : ℚ) : ℤ := (M * value.num) / (value.den : ℤ)
+
+private theorem floor_scaled_fraction (scale : ℤ) (value : ℚ) :
+    (scale * value.num) / (value.den : ℤ) = ⌊(scale : ℚ) * value⌋ := by
+  have fraction : (value.num : ℚ) / (value.den : ℚ) = value := by
+    rw [← Int.cast_natCast, Rat.intCast_div_eq_divInt, Rat.num_divInt_den]
+  rw [← Rat.floor_intCast_div_natCast, Int.cast_mul, mul_div_assoc, fraction]
+
+private theorem gridFloor_eq (value : ℚ) : gridFloor value = ⌊(M : ℚ) * value⌋ :=
+  floor_scaled_fraction M value
+
+/-- Convert to the grid with outward rounding. -/
+def fromRat (interval : IntervalRat) : SI :=
+  ⟨gridFloor interval.lo, gridFloor interval.hi + 1⟩
+
+private structure Encloses (outer : SI) (inner : IntervalRat) : Prop where
+  lower : (outer.lo : ℚ) / (M : ℚ) ≤ inner.lo
+  upper : inner.hi ≤ (outer.hi : ℚ) / (M : ℚ)
+
+private theorem fromRat_encloses (interval : IntervalRat) :
+    Encloses (fromRat interval) interval := by
+  constructor
+  · change (gridFloor interval.lo : ℚ) / (M : ℚ) ≤ interval.lo
+    rw [gridFloor_eq]
+    exact (div_le_iff₀' scale_pos).2 (Int.floor_le _)
+  · change interval.hi ≤ ((gridFloor interval.hi + 1 : ℤ) : ℚ) / (M : ℚ)
+    apply (le_div_iff₀' scale_pos).2
+    rw [gridFloor_eq]
+    push_cast
+    exact (Int.lt_floor_add_one _).le
+
+private theorem Encloses.add {outerLeft outerRight : SI} {innerLeft innerRight : IntervalRat}
+    (left : Encloses outerLeft innerLeft) (right : Encloses outerRight innerRight) :
+    Encloses (SI.add outerLeft outerRight) (innerLeft.add innerRight) := by
+  constructor
+  · simpa only [SI.add, Int.cast_add, add_div, IntervalRat.add]
+      using add_le_add left.lower right.lower
+  · simpa only [SI.add, Int.cast_add, add_div, IntervalRat.add]
+      using add_le_add left.upper right.upper
+
+private theorem Encloses.neg {outer : SI} {inner : IntervalRat} (covered : Encloses outer inner) :
+    Encloses (SI.neg outer) inner.neg := by
+  constructor
+  · simpa only [SI.neg, Int.cast_neg, neg_div, IntervalRat.neg] using neg_le_neg covered.upper
+  · simpa only [SI.neg, Int.cast_neg, neg_div, IntervalRat.neg] using neg_le_neg covered.lower
+
+private theorem floor_grid_le (scaled : ℤ) :
+    ((scaled / M : ℤ) : ℚ) / (M : ℚ) ≤ (scaled : ℚ) / (M : ℚ) ^ 2 := by
+  rw [pow_two, ← div_div]
+  apply div_le_div_of_nonneg_right _ scale_pos.le
+  apply (le_div_iff₀ scale_pos).2
+  exact_mod_cast Int.ediv_mul_le scaled (by norm_num [M])
+
+private theorem le_ceil_grid (scaled : ℤ) :
+    (scaled : ℚ) / (M : ℚ) ^ 2 ≤ ((-((-scaled) / M) : ℤ) : ℚ) / (M : ℚ) := by
+  rw [Int.cast_neg, neg_div, ← neg_le_neg_iff]
+  simp only [neg_neg, ← neg_div, ← Int.cast_neg]
+  exact floor_grid_le (-scaled)
+
+private theorem imin_eq_min (a b : ℤ) : SI.imin a b = min a b := by
+  unfold SI.imin
+  split_ifs with h
+  · exact (min_eq_left h).symm
+  · exact (min_eq_right (le_of_not_ge h)).symm
+
+private theorem imax_eq_max (a b : ℤ) : SI.imax a b = max a b := by
+  unfold SI.imax
+  split_ifs with h
+  · exact (max_eq_right h).symm
+  · exact (max_eq_left (le_of_not_ge h)).symm
+
+private def toInterval (outer : SI) (ordered : (outer.lo : ℚ) / M ≤ (outer.hi : ℚ) / M) :
+    IntervalRat :=
+  ⟨(outer.lo : ℚ) / M, (outer.hi : ℚ) / M, ordered⟩
+
+private theorem Encloses.ordered {outer : SI} {inner : IntervalRat}
+    (enclosed : Encloses outer inner) : (outer.lo : ℚ) / M ≤ (outer.hi : ℚ) / M :=
+  enclosed.lower.trans (inner.le.trans enclosed.upper)
+
+private theorem Encloses.mul {outerLeft outerRight : SI} {innerLeft innerRight : IntervalRat}
+    (left : Encloses outerLeft innerLeft) (right : Encloses outerRight innerRight) :
+    Encloses (SI.mul outerLeft outerRight) (innerLeft.mul innerRight) := by
+  let leftInterval := toInterval outerLeft left.ordered
+  let rightInterval := toInterval outerRight right.ordered
+  have leftCovered : Covers leftInterval innerLeft := ⟨left.lower, left.upper⟩
+  have rightCovered : Covers rightInterval innerRight := ⟨right.lower, right.upper⟩
+  have multiplied := leftCovered.mul rightCovered
+  constructor
+  · apply le_trans _ multiplied.lower
+    simp only [SI.mul, imin_eq_min, leftInterval, rightInterval, IntervalRat.mul, toInterval,
+      IntervalRat.min4, div_mul_div_comm, ← pow_two, ← Int.cast_mul, min_div_div_right
+      (sq_nonneg (M : ℚ)), ← Int.cast_min]
+    exact floor_grid_le _
+  · apply le_trans multiplied.upper
+    simp only [SI.mul, imax_eq_max, leftInterval, rightInterval, IntervalRat.mul, toInterval,
+      IntervalRat.max4, div_mul_div_comm, ← pow_two, ← Int.cast_mul, max_div_div_right
+      (sq_nonneg (M : ℚ)), ← Int.cast_max]
+    exact le_ceil_grid _
+
+/-- Test whether the grid interval has strictly positive or strictly negative sign. -/
+def excludesZero (interval : SI) : Bool := decide (interval.hi < 0 ∨ 0 < interval.lo)
+
+private theorem Encloses.excludesZero {outer : SI} {inner : IntervalRat}
+    (enclosed : Encloses outer inner) (excluded : excludesZero outer = true) :
+    intervalExcludesZero inner = true := by
+  simp only [FixedPointResiduals.excludesZero, intervalExcludesZero,
+    decide_eq_true_eq] at excluded ⊢
+  rcases excluded with negative | positive
+  · exact Or.inl (enclosed.upper.trans_lt (div_neg_of_neg_of_pos (by exact_mod_cast negative)
+      scale_pos))
+  · exact Or.inr ((div_pos (by exact_mod_cast positive) scale_pos).trans_le enclosed.lower)
+
+private theorem Encloses.trans {outer : SI} {middle inner : IntervalRat}
+    (first : Encloses outer middle) (second : Covers middle inner) :
+    Encloses outer inner :=
+  ⟨first.lower.trans second.lower, second.upper.trans first.upper⟩
+
+private theorem covers_clip (interval : IntervalRat) :
+    Covers interval (FastIntervals.clip interval) := by
+  unfold FastIntervals.clip
+  split
+  · rename_i result equation
+    exact ⟨(intersect_subset_left equation).1, (intersect_subset_left equation).2⟩
+  · exact Covers.refl interval
+
+/-- Evaluate a Taylor polynomial by Horner iteration on the grid. -/
+def horner (coefficients : List ℚ) (interval : SI) : SI :=
+  coefficients.foldr (fun coefficient value =>
+    SI.add (fromRat (singleton coefficient)) (SI.mul value interval))
+    (fromRat (singleton 0))
+
+private theorem horner_encloses (coefficients : List ℚ) {outer : SI}
+    {inner : IntervalRat} (covered : Encloses outer inner) :
+    Encloses (horner coefficients outer) (evalTaylorSeries coefficients inner) := by
+  induction coefficients with
+  | nil => exact fromRat_encloses _
+  | cons coefficient rest ih =>
+    exact (fromRat_encloses (singleton coefficient)).add (ih.mul covered)
+
+/-- Outward enclosure of the degree-ten sine approximation and its remainder. -/
+def sine (interval : IntervalRat) : SI :=
+  let input := fromRat interval
+  let remainder := fromRat (sinRemainderBoundComputable interval 10)
+  if 0 < interval.lo then
+    SI.add (SI.mul (horner FastIntervals.sineEvenCoefficients (SI.mul input input)) input)
+      remainder
+  else
+    SI.add (horner FastIntervals.sineCoefficients input) remainder
+
+/-- Outward enclosure of the degree-ten cosine approximation and its remainder. -/
+def cosine (interval : IntervalRat) : SI :=
+  let input := fromRat interval
+  let remainder := fromRat (cosRemainderBoundComputable interval 10)
+  if 0 < interval.lo then
+    SI.add (horner FastIntervals.cosineEvenCoefficients (SI.mul input input)) remainder
+  else
+    SI.add (horner FastIntervals.cosineCoefficients input) remainder
+
+private theorem sine_encloses (interval : IntervalRat) :
+    Encloses (sine interval) (sinComputable interval 10) := by
+  rw [← FastIntervals.sineSparse_eq]
+  simp only [sine, FastIntervals.sineSparse]
+  have input := fromRat_encloses interval
+  have remainder := fromRat_encloses (sinRemainderBoundComputable interval 10)
+  split_ifs with positive
+  · simp only [FastIntervals.multiplyForTaylor_eq_mul,
+      FastIntervals.evalTaylor_eq_evalTaylorSeries]
+    exact (((horner_encloses _ (input.mul input)).mul input).add remainder).trans
+      (covers_clip _)
+  · simp only [FastIntervals.sine, FastIntervals.evalTaylor_eq_evalTaylorSeries]
+    exact ((horner_encloses _ input).add remainder).trans (covers_clip _)
+
+private theorem cosine_encloses (interval : IntervalRat) :
+    Encloses (cosine interval) (cosComputable interval 10) := by
+  rw [← FastIntervals.cosineSparse_eq]
+  simp only [cosine, FastIntervals.cosineSparse]
+  have input := fromRat_encloses interval
+  have remainder := fromRat_encloses (cosRemainderBoundComputable interval 10)
+  split_ifs with positive
+  · simp only [FastIntervals.multiplyForTaylor_eq_mul,
+      FastIntervals.evalTaylor_eq_evalTaylorSeries]
+    exact ((horner_encloses _ (input.mul input)).add remainder).trans (covers_clip _)
+  · simp only [FastIntervals.cosine, FastIntervals.evalTaylor_eq_evalTaylorSeries]
+    exact ((horner_encloses _ input).add remainder).trans (covers_clip _)
+
+/-- Compute the two scaled residuals using pre-evaluated trigonometric bounds. -/
+def residuals
+    (phi theta cosinePhi sinePhi cosineTheta sineTheta : SI) :
+    SI × SI :=
+  let multiply := SI.mul
+  let subtract := fun a b => SI.add a (SI.neg b)
+  let scalar := fun q => fromRat (IntervalRat.singleton q)
+  let scale := fun q a => multiply (scalar q) a
+  let one := scalar 1
+  let half := scalar (1 / 2)
+  let pi := fromRat kernelPiInterval
+  let delta := subtract theta phi
+  let base := SI.add
+    (SI.add (subtract (subtract (scale (1 / 2) pi) phi) theta)
+      (scale (1 / 2) delta)) (scale (1 / 4) (multiply delta delta))
+  let denominator := subtract cosinePhi
+    (multiply (SI.add one (scale (1 / 2) delta)) sinePhi)
+  let numerator := SI.add
+    (SI.add (SI.add sinePhi half) (SI.neg (scale (1 / 2) cosinePhi)))
+    (multiply base sinePhi)
+  let numeratorB := SI.add
+    (multiply numerator (SI.add one (scale (1 / 2) delta)))
+    (multiply base denominator)
+  let first := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (subtract cosineTheta cosinePhi))
+        (multiply (scale 2 numeratorB) sinePhi))
+      (multiply (multiply (subtract delta one) cosineTheta) denominator))
+      (SI.neg (multiply sineTheta denominator)))
+      (multiply cosinePhi denominator)) (multiply sinePhi denominator)
+  let second := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (SI.add (scale 3 sineTheta) sinePhi))
+        (multiply (scale 2 numeratorB) cosinePhi))
+      (multiply (multiply (scale 3 (subtract delta one)) sineTheta) denominator))
+      (multiply (scale 3 cosineTheta) denominator))
+      (SI.neg (multiply sinePhi denominator)))
+    (multiply cosinePhi denominator)
+  (first, second)
+
+/-- Replay `residuals` with a supplied grid product. -/
+def residualsWithProduct
+    (multiply : SI → SI → SI) (phi theta cosinePhi sinePhi cosineTheta sineTheta : SI) :
+    SI × SI :=
+  let subtract := fun a b => SI.add a (SI.neg b)
+  let scalar := fun q => fromRat (IntervalRat.singleton q)
+  let scale := fun q a => multiply (scalar q) a
+  let one := scalar 1
+  let half := scalar (1 / 2)
+  let pi := fromRat kernelPiInterval
+  let delta := subtract theta phi
+  let base := SI.add
+    (SI.add (subtract (subtract (scale (1 / 2) pi) phi) theta)
+      (scale (1 / 2) delta)) (scale (1 / 4) (multiply delta delta))
+  let denominator := subtract cosinePhi
+    (multiply (SI.add one (scale (1 / 2) delta)) sinePhi)
+  let numerator := SI.add
+    (SI.add (SI.add sinePhi half) (SI.neg (scale (1 / 2) cosinePhi)))
+    (multiply base sinePhi)
+  let numeratorB := SI.add
+    (multiply numerator (SI.add one (scale (1 / 2) delta)))
+    (multiply base denominator)
+  let cosinePhiProduct := multiply cosinePhi denominator
+  let sinePhiProduct := multiply sinePhi denominator
+  let first := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (subtract cosineTheta cosinePhi))
+        (multiply (scale 2 numeratorB) sinePhi))
+      (multiply (multiply (subtract delta one) cosineTheta) denominator))
+      (SI.neg (multiply sineTheta denominator)))
+      cosinePhiProduct) sinePhiProduct
+  let second := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (SI.add (scale 3 sineTheta) sinePhi))
+        (multiply (scale 2 numeratorB) cosinePhi))
+      (multiply (multiply (scale 3 (subtract delta one)) sineTheta) denominator))
+      (multiply (scale 3 cosineTheta) denominator))
+      (SI.neg sinePhiProduct)) cosinePhiProduct
+  (first, second)
+
+/-- Evaluate the two residuals using the supplied grid operations. -/
+def residualsFromGrid (scalar : ℚ → SI) (pi : SI) (scale : ℚ → SI → SI)
+    (multiply : SI → SI → SI) (phi theta cosinePhi sinePhi cosineTheta sineTheta : SI) :
+    SI × SI :=
+  let subtract := fun a b => SI.add a (SI.neg b)
+  let one := scalar 1
+  let half := scalar (1 / 2)
+  let delta := subtract theta phi
+  let halfDelta := scale (1 / 2) delta
+  let base := SI.add
+    (SI.add (subtract (subtract (scale (1 / 2) pi) phi) theta)
+      halfDelta) (scale (1 / 4) (multiply delta delta))
+  let onePlusHalfDelta := SI.add one halfDelta
+  let denominator := subtract cosinePhi
+    (multiply onePlusHalfDelta sinePhi)
+  let numerator := SI.add
+    (SI.add (SI.add sinePhi half) (SI.neg (scale (1 / 2) cosinePhi)))
+    (multiply base sinePhi)
+  let numeratorB := SI.add
+    (multiply numerator onePlusHalfDelta)
+    (multiply base denominator)
+  let cosinePhiProduct := multiply cosinePhi denominator
+  let sinePhiProduct := multiply sinePhi denominator
+  let first := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (subtract cosineTheta cosinePhi))
+        (multiply (scale 2 numeratorB) sinePhi))
+      (multiply (multiply (subtract delta one) cosineTheta) denominator))
+      (SI.neg (multiply sineTheta denominator)))
+      cosinePhiProduct) sinePhiProduct
+  let second := SI.add
+    (SI.add (SI.add (SI.add
+      (subtract (multiply numerator (SI.add (scale 3 sineTheta) sinePhi))
+        (multiply (scale 2 numeratorB) cosinePhi))
+      (multiply (multiply (scale 3 (subtract delta one)) sineTheta) denominator))
+      (multiply (scale 3 cosineTheta) denominator))
+      (SI.neg sinePhiProduct)) cosinePhiProduct
+  (first, second)
+
+private theorem residualsFromGrid_encloses {Covered : SI → IntervalRat → Prop}
+    (scalar : ℚ → SI) (pi : SI) (scale : ℚ → SI → SI) (multiply : SI → SI → SI)
+    (scalarEncloses : ∀ value, Covered (scalar value) (singleton value))
+    (piEncloses : Covered pi kernelPiInterval)
+    (scaleEncloses : ∀ {value : ℚ} {outer : SI} {inner : IntervalRat}, 0 ≤ value →
+      Covered outer inner → Covered (scale value outer) ((singleton value).mul inner))
+    (addEncloses : ∀ {a b : SI} {x y : IntervalRat}, Covered a x → Covered b y →
+      Covered (SI.add a b) (x.add y))
+    (negEncloses : ∀ {a : SI} {x : IntervalRat}, Covered a x → Covered (SI.neg a) x.neg)
+    (multiplyEncloses : ∀ {a b : SI} {x y : IntervalRat}, Covered a x → Covered b y →
+      Covered (multiply a b) (x.mul y))
+    {phi theta cosinePhi sinePhi cosineTheta sineTheta : IntervalRat}
+    {gridPhi gridTheta gridCosinePhi gridSinePhi gridCosineTheta gridSineTheta : SI}
+    (phiEnclosed : Covered gridPhi phi) (thetaEnclosed : Covered gridTheta theta)
+    (cosinePhiEnclosed : Covered gridCosinePhi cosinePhi)
+    (sinePhiEnclosed : Covered gridSinePhi sinePhi)
+    (cosineThetaEnclosed : Covered gridCosineTheta cosineTheta)
+    (sineThetaEnclosed : Covered gridSineTheta sineTheta) :
+    let outer := residualsFromGrid scalar pi scale multiply gridPhi gridTheta
+      gridCosinePhi gridSinePhi gridCosineTheta gridSineTheta
+    let inner := FastIntervals.residualIntervals mul phi theta
+      cosinePhi sinePhi cosineTheta sineTheta
+    Covered outer.1 inner.1 ∧ Covered outer.2 inner.2 := by
+  let halfScale {outer : SI} {inner : IntervalRat} (covered : Covered outer inner) :=
+    scaleEncloses (value := 1 / 2) (by norm_num) covered
+  let quarterScale {outer : SI} {inner : IntervalRat} (covered : Covered outer inner) :=
+    scaleEncloses (value := 1 / 4) (by norm_num) covered
+  let twice {outer : SI} {inner : IntervalRat} (covered : Covered outer inner) :=
+    scaleEncloses (value := 2) (by norm_num) covered
+  let thrice {outer : SI} {inner : IntervalRat} (covered : Covered outer inner) :=
+    scaleEncloses (value := 3) (by norm_num) covered
+  let delta := addEncloses thetaEnclosed (negEncloses phiEnclosed)
+  let halfDelta := halfScale delta
+  let unit := scalarEncloses 1
+  let base := addEncloses
+    (addEncloses (addEncloses (halfScale piEncloses) (negEncloses phiEnclosed))
+      (negEncloses thetaEnclosed)) halfDelta
+  let base := addEncloses base (quarterScale (multiplyEncloses delta delta))
+  let onePlusHalfDelta := addEncloses unit halfDelta
+  let denominator := addEncloses cosinePhiEnclosed
+    (negEncloses (multiplyEncloses onePlusHalfDelta sinePhiEnclosed))
+  let numerator := addEncloses
+    (addEncloses (addEncloses sinePhiEnclosed (scalarEncloses (1 / 2)))
+      (negEncloses (halfScale cosinePhiEnclosed))) (multiplyEncloses base sinePhiEnclosed)
+  let numeratorB := addEncloses (multiplyEncloses numerator onePlusHalfDelta)
+    (multiplyEncloses base denominator)
+  let centered := addEncloses delta (negEncloses unit)
+  let firstDifference := addEncloses cosineThetaEnclosed (negEncloses cosinePhiEnclosed)
+  let first := addEncloses (multiplyEncloses numerator firstDifference)
+    (negEncloses (multiplyEncloses (twice numeratorB) sinePhiEnclosed))
+  let centeredCosine := multiplyEncloses (multiplyEncloses centered cosineThetaEnclosed) denominator
+  let sineThetaProduct := multiplyEncloses sineThetaEnclosed denominator
+  let cosinePhiProduct := multiplyEncloses cosinePhiEnclosed denominator
+  let sinePhiProduct := multiplyEncloses sinePhiEnclosed denominator
+  let first := addEncloses (addEncloses (addEncloses (addEncloses first centeredCosine)
+    (negEncloses sineThetaProduct)) cosinePhiProduct) sinePhiProduct
+  let secondSum := addEncloses (thrice sineThetaEnclosed) sinePhiEnclosed
+  let second := addEncloses (multiplyEncloses numerator secondSum)
+    (negEncloses (multiplyEncloses (twice numeratorB) cosinePhiEnclosed))
+  let centeredSine := multiplyEncloses
+    (multiplyEncloses (thrice centered) sineThetaEnclosed) denominator
+  let scaledCosineTheta := multiplyEncloses (thrice cosineThetaEnclosed) denominator
+  let second := addEncloses (addEncloses (addEncloses (addEncloses second centeredSine)
+    scaledCosineTheta) (negEncloses sinePhiProduct)) cosinePhiProduct
+  exact ⟨first, second⟩
+
+private theorem residualsWithProduct_encloses
+    (multiply : SI → SI → SI)
+    (multiplyEncloses : ∀ {a b : SI} {x y : IntervalRat}, Encloses a x → Encloses b y →
+      Encloses (multiply a b) (x.mul y))
+    {phi theta cosinePhi sinePhi cosineTheta sineTheta : IntervalRat}
+    {gridPhi gridTheta gridCosinePhi gridSinePhi gridCosineTheta gridSineTheta : SI}
+    (phiEnclosed : Encloses gridPhi phi) (thetaEnclosed : Encloses gridTheta theta)
+    (cosinePhiEnclosed : Encloses gridCosinePhi cosinePhi)
+    (sinePhiEnclosed : Encloses gridSinePhi sinePhi)
+    (cosineThetaEnclosed : Encloses gridCosineTheta cosineTheta)
+    (sineThetaEnclosed : Encloses gridSineTheta sineTheta) :
+    let outer := residualsWithProduct multiply gridPhi gridTheta gridCosinePhi gridSinePhi
+      gridCosineTheta gridSineTheta
+    let inner := FastIntervals.residualIntervals mul phi theta
+      cosinePhi sinePhi cosineTheta sineTheta
+    Encloses outer.1 inner.1 ∧ Encloses outer.2 inner.2 :=
+  residualsFromGrid_encloses (fun value => fromRat (singleton value)) (fromRat kernelPiInterval)
+    (fun value outer => multiply (fromRat (singleton value)) outer) multiply
+    (fun value => fromRat_encloses (singleton value)) (fromRat_encloses kernelPiInterval)
+    (fun {_ _ _} _ covered => multiplyEncloses (fromRat_encloses (singleton _)) covered)
+    Encloses.add Encloses.neg multiplyEncloses phiEnclosed thetaEnclosed
+    cosinePhiEnclosed sinePhiEnclosed cosineThetaEnclosed sineThetaEnclosed
+
+private theorem residuals_enclose
+    {phi theta cosinePhi sinePhi cosineTheta sineTheta : IntervalRat}
+    {gridPhi gridTheta gridCosinePhi gridSinePhi gridCosineTheta gridSineTheta : SI}
+    (phiEnclosed : Encloses gridPhi phi) (thetaEnclosed : Encloses gridTheta theta)
+    (cosinePhiEnclosed : Encloses gridCosinePhi cosinePhi)
+    (sinePhiEnclosed : Encloses gridSinePhi sinePhi)
+    (cosineThetaEnclosed : Encloses gridCosineTheta cosineTheta)
+    (sineThetaEnclosed : Encloses gridSineTheta sineTheta) :
+    let outer := residuals gridPhi gridTheta gridCosinePhi gridSinePhi
+      gridCosineTheta gridSineTheta
+    let inner := FastIntervals.residualIntervals mul phi theta
+      cosinePhi sinePhi cosineTheta sineTheta
+    Encloses outer.1 inner.1 ∧ Encloses outer.2 inner.2 :=
+  residualsWithProduct_encloses SI.mul Encloses.mul phiEnclosed thetaEnclosed
+    cosinePhiEnclosed sinePhiEnclosed cosineThetaEnclosed sineThetaEnclosed
+
+/-- Check whether the rounded residuals exclude zero. -/
+def rejects (cell : AngleCell) : Bool :=
+  let phi := cell.phiI
+  let theta := cell.thetaI
+  let bounds := residuals (fromRat phi) (fromRat theta)
+    (cosine phi) (sine phi)
+    (cosine theta) (sine theta)
+  excludesZero bounds.1 || excludesZero bounds.2
+
+private theorem rejected_of_enclosures (cell : AngleCell) {bounds : SI × SI}
+    (covered :
+      let inner := FastIntervals.residualIntervals mul cell.phiI cell.thetaI
+        (cosComputable cell.phiI 10) (sinComputable cell.phiI 10)
+        (cosComputable cell.thetaI 10) (sinComputable cell.thetaI 10)
+      Encloses bounds.1 inner.1 ∧ Encloses bounds.2 inner.2)
+    (checked : (excludesZero bounds.1 || excludesZero bounds.2) = true) :
+    cell.rejected = true := by
+  have original : FastIntervals.rejectWith mul cell
+      (cosComputable cell.phiI 10) (sinComputable cell.phiI 10)
+      (cosComputable cell.thetaI 10) (sinComputable cell.thetaI 10) =
+      cell.rejected := rfl
+  rw [← original]
+  simp only [Bool.or_eq_true] at checked
+  simp only [FastIntervals.rejectWith, Bool.or_eq_true]
+  exact checked.imp covered.1.excludesZero covered.2.excludesZero
+
+private theorem rejected_of_rounded (cell : AngleCell) (checked : rejects cell = true) :
+    cell.rejected = true := by
+  have covered := residuals_enclose
+    (fromRat_encloses cell.phiI) (fromRat_encloses cell.thetaI)
+    (cosine_encloses cell.phiI)
+    (sine_encloses cell.phiI)
+    (cosine_encloses cell.thetaI)
+    (sine_encloses cell.thetaI)
+  simp only [rejects] at checked
+  exact rejected_of_enclosures cell covered checked
+
+/-- Check the grid first and use exact evaluation when the sign is inconclusive. -/
+@[instance_reducible] def decidableRejected (cell : AngleCell) :
+    Decidable (cell.rejected = true) :=
+  if checked : rejects cell = true then
+    isTrue (by exact rejected_of_rounded cell checked)
+  else
+    FastIntervals.decidableRejectedSparse cell
+
+/-! ## Sign-based grid replay -/
+
+/-- Round a product outwards using two endpoints when the right interval is nonnegative. -/
+def multiplyNonnegativeRight (left right : SI) : SI :=
+  let lower := left.lo * (if 0 ≤ left.lo then right.lo else right.hi)
+  let upper := left.hi * (if 0 ≤ left.hi then right.hi else right.lo)
+  ⟨lower / M, -((-upper) / M)⟩
+
+private theorem lowerProduct_eq (value : ℤ) (lower upper : ℤ) (ordered : lower ≤ upper) :
+    value * (if 0 ≤ value then lower else upper) = min (value * lower) (value * upper) := by
+  split_ifs with nonnegative
+  · exact (min_eq_left (mul_le_mul_of_nonneg_left ordered nonnegative)).symm
+  · exact (min_eq_right (mul_le_mul_of_nonpos_left ordered (le_of_not_ge nonnegative))).symm
+
+private theorem upperProduct_eq (value : ℤ) (lower upper : ℤ) (ordered : lower ≤ upper) :
+    value * (if 0 ≤ value then upper else lower) = max (value * lower) (value * upper) := by
+  split_ifs with nonnegative
+  · exact (max_eq_right (mul_le_mul_of_nonneg_left ordered nonnegative)).symm
+  · exact (max_eq_left (mul_le_mul_of_nonpos_left ordered (le_of_not_ge nonnegative))).symm
+
+private theorem multiplyNonnegativeRight_eq (left right : SI)
+    (leftOrdered : left.lo ≤ left.hi) (rightOrdered : right.lo ≤ right.hi)
+    (nonnegative : 0 ≤ right.lo) :
+    multiplyNonnegativeRight left right = SI.mul left right := by
+  have lower := mul_le_mul_of_nonneg_right leftOrdered nonnegative
+  have upper := mul_le_mul_of_nonneg_right leftOrdered (nonnegative.trans rightOrdered)
+  simp only [multiplyNonnegativeRight, SI.mul, imin_eq_min, imax_eq_max,
+    lowerProduct_eq _ _ _ rightOrdered, upperProduct_eq _ _ _ rightOrdered,
+    min_eq_left (min_le_min lower upper), max_eq_right (max_le_max lower upper)]
+
+/-- Round the Taylor error radius for a nonnegative endpoint upwards in grid units,
+without normalizing the rational error term. -/
+def remainderRadius (value : ℚ) : ℤ :=
+  (M * value.num ^ 11) / ((value.den ^ 11 * 39916800 : ℕ) : ℤ) + 1
+
+private theorem remainderRadius_bound (value : ℚ) :
+    value ^ 11 / 39916800 ≤ (remainderRadius value : ℚ) / M := by
+  have fraction : (value.num : ℚ) / (value.den : ℚ) = value := by
+    rw [← Int.cast_natCast, Rat.intCast_div_eq_divInt, Rat.num_divInt_den]
+  apply (le_div_iff₀' scale_pos).2
+  have floorBound := Int.lt_floor_add_one
+    ((M : ℚ) * (value ^ 11 / 39916800))
+  have scaledFloor : ⌊(M : ℚ) * (value ^ 11 / 39916800)⌋ =
+      (M * value.num ^ 11) / ((value.den ^ 11 * 39916800 : ℕ) : ℤ) := by
+    rw [← Rat.floor_intCast_div_natCast]
+    push_cast
+    have powerFraction : (value.num : ℚ) ^ 11 / (value.den : ℚ) ^ 11 = value ^ 11 := by
+      rw [← div_pow, fraction]
+    congr 1
+    calc
+      _ = (M : ℚ) * (((value.num : ℚ) ^ 11 / (value.den : ℚ) ^ 11) / 39916800) := by
+        rw [powerFraction]
+      _ = _ := by rw [div_div, ← mul_div_assoc]
+  rw [scaledFloor] at floorBound
+  simpa only [remainderRadius, Int.cast_add, Int.cast_one] using floorBound.le
+
+private theorem Encloses.orderedGrid {outer : SI} {inner : IntervalRat}
+    (enclosed : Encloses outer inner) : outer.lo ≤ outer.hi := by
+  exact_mod_cast (div_le_div_iff_of_pos_right scale_pos).1 enclosed.ordered
+
+private theorem Encloses.mulNonnegativeRight
+    {outerLeft outerRight : SI} {innerLeft innerRight : IntervalRat}
+    (left : Encloses outerLeft innerLeft) (right : Encloses outerRight innerRight)
+    (nonnegative : 0 ≤ outerRight.lo) :
+    Encloses (multiplyNonnegativeRight outerLeft outerRight) (innerLeft.mul innerRight) := by
+  rw [multiplyNonnegativeRight_eq _ _ left.orderedGrid right.orderedGrid nonnegative]
+  exact left.mul right
+
+/-- Evaluate a Taylor polynomial by Horner iteration on a nonnegative grid interval. -/
+def hornerNonnegative (coefficients : List ℚ) (input : SI) : SI :=
+  coefficients.foldr (fun coefficient partialSum =>
+    SI.add (fromRat (singleton coefficient)) (multiplyNonnegativeRight partialSum input))
+    (fromRat (singleton 0))
+
+private theorem hornerNonnegative_encloses (coefficients : List ℚ) {outer : SI}
+    {inner : IntervalRat} (covered : Encloses outer inner) (nonnegative : 0 ≤ outer.lo) :
+    Encloses (hornerNonnegative coefficients outer) (evalTaylorSeries coefficients inner) := by
+  induction coefficients with
+  | nil => exact fromRat_encloses _
+  | cons coefficient rest ih =>
+    exact (fromRat_encloses (singleton coefficient)).add
+      (ih.mulNonnegativeRight covered nonnegative)
+
+private theorem fromRat_lower_nonnegative (interval : IntervalRat) (nonnegative : 0 ≤ interval.lo) :
+    0 ≤ (fromRat interval).lo := by
+  change 0 ≤ gridFloor interval.lo
+  rw [gridFloor_eq]
+  exact Int.floor_nonneg.mpr (mul_nonneg scale_pos.le nonnegative)
+
+private theorem multiplyNonnegativeRight_lower_nonnegative (left right : SI)
+    (leftNonnegative : 0 ≤ left.lo) (rightNonnegative : 0 ≤ right.lo) :
+    0 ≤ (multiplyNonnegativeRight left right).lo := by
+  simp only [multiplyNonnegativeRight, ite_eq_left leftNonnegative]
+  exact Int.ediv_nonneg (mul_nonneg leftNonnegative rightNonnegative) (by norm_num [M])
+
+/-- Enclose the Taylor remainder symmetrically about zero. -/
+def taylorRemainder (value : ℚ) : SI :=
+  let radius := remainderRadius value
+  ⟨-radius, radius⟩
+
+private theorem taylorRemainder_encloses (interval : IntervalRat) (nonnegative : 0 ≤ interval.lo) :
+    Encloses (taylorRemainder interval.hi) (sinRemainderBoundComputable interval 10) := by
+  have hiNonnegative := nonnegative.trans interval.le
+  have maxAbs_eq : maxAbs interval = interval.hi := by
+    rw [maxAbs, abs_of_nonneg nonnegative, abs_of_nonneg hiNonnegative, max_eq_right interval.le]
+  have factorial : ratFactorial 11 = 39916800 := by decide +kernel
+  have upper : (sinRemainderBoundComputable interval 10).hi ≤
+      (remainderRadius interval.hi : ℚ) / M := by
+    change maxAbs interval ^ 11 / ratFactorial 11 ≤ _
+    rw [maxAbs_eq, factorial]
+    exact remainderRadius_bound _
+  refine ⟨?_, upper⟩
+  change ((-(remainderRadius interval.hi) : ℤ) : ℚ) / M ≤
+    -(sinRemainderBoundComputable interval 10).hi
+  simpa only [Int.cast_neg, neg_div] using neg_le_neg upper
+
+/-- Enclose cosine and sine together for a positive input, using the same square and radius. -/
+def positiveTrig (interval : IntervalRat) : SI × SI :=
+  let input := fromRat interval
+  let square := multiplyNonnegativeRight input input
+  let remainder := taylorRemainder interval.hi
+  (SI.add (hornerNonnegative FastIntervals.cosineEvenCoefficients square) remainder,
+    SI.add (multiplyNonnegativeRight (hornerNonnegative FastIntervals.sineEvenCoefficients square)
+      input) remainder)
+
+private theorem positiveTrig_encloses (interval : IntervalRat) (positive : 0 < interval.lo) :
+    Encloses (positiveTrig interval).1 (cosComputable interval 10) ∧
+    Encloses (positiveTrig interval).2 (sinComputable interval 10) := by
+  let input := fromRat_encloses interval
+  let nonnegative := fromRat_lower_nonnegative interval positive.le
+  let square := input.mulNonnegativeRight input nonnegative
+  let squareNonnegative := multiplyNonnegativeRight_lower_nonnegative _ _ nonnegative nonnegative
+  let remainder := taylorRemainder_encloses interval positive.le
+  have cosineTaylor := hornerNonnegative_encloses FastIntervals.cosineEvenCoefficients
+    square squareNonnegative
+  have sineTaylor := hornerNonnegative_encloses FastIntervals.sineEvenCoefficients
+    square squareNonnegative
+  rw [← FastIntervals.cosineSparse_eq, ← FastIntervals.sineSparse_eq]
+  simp only [FastIntervals.cosineSparse, FastIntervals.sineSparse, ite_eq_left positive,
+    FastIntervals.multiplyForTaylor_eq_mul, FastIntervals.evalTaylor_eq_evalTaylorSeries]
+  exact ⟨(cosineTaylor.add remainder).trans (covers_clip _),
+    ((sineTaylor.mulNonnegativeRight input nonnegative).add remainder).trans (covers_clip _)⟩
+
+/-- Select the specialized trigonometric evaluation on positive inputs. -/
+def trigBounds (interval : IntervalRat) : SI × SI :=
+  if 0 < interval.lo then positiveTrig interval else (cosine interval, sine interval)
+
+private theorem trigBounds_encloses (interval : IntervalRat) :
+    Encloses (trigBounds interval).1 (cosComputable interval 10) ∧
+    Encloses (trigBounds interval).2 (sinComputable interval 10) := by
+  unfold trigBounds
+  split_ifs with positive
+  · exact positiveTrig_encloses interval positive
+  · exact ⟨cosine_encloses interval, sine_encloses interval⟩
+
+/-- Use two endpoint products whenever one interval is nonnegative. -/
+def multiplyGrid (left right : SI) : SI :=
+  if 0 ≤ right.lo then multiplyNonnegativeRight left right
+  else if 0 ≤ left.lo then multiplyNonnegativeRight right left
+  else SI.mul left right
+
+private theorem gridMul_comm (left right : SI) : SI.mul left right = SI.mul right left := by
+  simp only [SI.mul, imin_eq_min, imax_eq_max]
+  congr 2 <;> ac_rfl
+
+private theorem Encloses.mulViaGrid
+    {outerLeft outerRight : SI} {innerLeft innerRight : IntervalRat}
+    (left : Encloses outerLeft innerLeft) (right : Encloses outerRight innerRight) :
+    Encloses (multiplyGrid outerLeft outerRight) (innerLeft.mul innerRight) := by
+  unfold multiplyGrid
+  split_ifs with rightNonnegative leftNonnegative
+  · exact left.mulNonnegativeRight right rightNonnegative
+  · rw [multiplyNonnegativeRight_eq _ _ right.orderedGrid left.orderedGrid leftNonnegative,
+      gridMul_comm]
+    exact left.mul right
+  · exact left.mul right
+
+/-- Test for a strict residual sign using the specialized grid operations. -/
+def rejectsFast (cell : AngleCell) : Bool :=
+  let phi := cell.phiI
+  let theta := cell.thetaI
+  let phiTrig := trigBounds phi
+  let thetaTrig := trigBounds theta
+  let bounds := residualsWithProduct multiplyGrid (fromRat phi) (fromRat theta)
+    phiTrig.1 phiTrig.2 thetaTrig.1 thetaTrig.2
+  excludesZero bounds.1 || excludesZero bounds.2
+
+private theorem rejected_of_fast (cell : AngleCell) (checked : rejectsFast cell = true) :
+    cell.rejected = true := by
+  have phi := trigBounds_encloses cell.phiI
+  have theta := trigBounds_encloses cell.thetaI
+  have covered := residualsWithProduct_encloses multiplyGrid Encloses.mulViaGrid
+    (fromRat_encloses cell.phiI) (fromRat_encloses cell.thetaI) phi.1 phi.2 theta.1 theta.2
+  exact rejected_of_enclosures cell covered checked
+
+/-- Decide rejection with the specialized grid evaluator, falling back to exact arithmetic. -/
+@[instance_reducible] def decidableRejectedFast (cell : AngleCell) :
+    Decidable (cell.rejected = true) :=
+  if checked : rejectsFast cell = true then
+    isTrue (by exact rejected_of_fast cell checked)
+  else
+    FastIntervals.decidableRejectedSparse cell
+
+/-! ## Binary-grid replay
+
+The binary grid uses smaller integers for a first pass. The enclosure proofs
+use the same depth-ten Taylor polynomials and residual formulas as the finer
+grid. If rounding makes the sign inconclusive, replay continues on the finer
+grid.
+-/
+
+namespace BinaryGrid
+
+/-- One grid unit is 2⁻³⁰, so most endpoint products fit in small integers. -/
+def denominator : ℤ := 1073741824
+
+private theorem denominator_pos : (0 : ℚ) < (denominator : ℚ) := by
+  norm_num [denominator]
+
+/-- Round a rational down to an integer number of binary grid units. -/
+def floor (value : ℚ) : ℤ :=
+  (denominator * value.num) / (value.den : ℤ)
+
+/-- Enclose a rational interval by rounding its endpoints outwards. -/
+def ofRat (interval : IntervalRat) : SI :=
+  ⟨floor interval.lo, floor interval.hi + 1⟩
+
+private def Encloses (outer : SI) (inner : IntervalRat) : Prop :=
+  (outer.lo : ℚ) / denominator ≤ inner.lo ∧ inner.hi ≤ (outer.hi : ℚ) / denominator
+
+private theorem ofRat_encloses (interval : IntervalRat) :
+    Encloses (ofRat interval) interval := by
+  constructor
+  · change (floor interval.lo : ℚ) / denominator ≤ interval.lo
+    rw [floor, floor_scaled_fraction]
+    exact (div_le_iff₀' denominator_pos).2 (Int.floor_le _)
+  · change interval.hi ≤ ((floor interval.hi + 1 : ℤ) : ℚ) / denominator
+    apply (le_div_iff₀' denominator_pos).2
+    rw [floor, floor_scaled_fraction, Int.cast_add, Int.cast_one]
+    exact (Int.lt_floor_add_one _).le
+
+private theorem Encloses.add {a b : SI} {x y : IntervalRat}
+    (left : Encloses a x) (right : Encloses b y) :
+    Encloses (SI.add a b) (x.add y) := by
+  simpa only [Encloses, SI.add, IntervalRat.add, Int.cast_add, add_div]
+    using And.intro (add_le_add left.1 right.1) (add_le_add left.2 right.2)
+
+private theorem Encloses.neg {a : SI} {x : IntervalRat} (h : Encloses a x) :
+    Encloses (SI.neg a) x.neg := by
+  simpa only [Encloses, SI.neg, IntervalRat.neg, Int.cast_neg, neg_div]
+    using And.intro (neg_le_neg h.2) (neg_le_neg h.1)
+
+private theorem Encloses.trans {outer : SI} {middle inner : IntervalRat}
+    (first : Encloses outer middle) (second : Covers middle inner) :
+    Encloses outer inner :=
+  ⟨first.1.trans second.lower, second.upper.trans first.2⟩
+
+/-- Enclose a product using all four pairs of endpoints. -/
+def mulFull (left right : SI) : SI :=
+  let ll := left.lo * right.lo
+  let lh := left.lo * right.hi
+  let hl := left.hi * right.lo
+  let hh := left.hi * right.hi
+  ⟨SI.imin (SI.imin ll lh) (SI.imin hl hh) / denominator,
+    -((-SI.imax (SI.imax ll lh) (SI.imax hl hh)) / denominator)⟩
+
+private theorem round_product_down (product : ℤ) :
+    ((product / denominator : ℤ) : ℚ) / denominator ≤
+      (product : ℚ) / (denominator : ℚ) ^ 2 := by
+  rw [pow_two, ← div_div]
+  apply div_le_div_of_nonneg_right _ denominator_pos.le
+  apply (le_div_iff₀ denominator_pos).2
+  exact_mod_cast Int.ediv_mul_le product (by norm_num [denominator])
+
+private theorem round_product_up (product : ℤ) :
+    (product : ℚ) / (denominator : ℚ) ^ 2 ≤
+      ((-((-product) / denominator) : ℤ) : ℚ) / denominator := by
+  rw [Int.cast_neg, neg_div, ← neg_le_neg_iff]
+  simp only [neg_neg, ← neg_div, ← Int.cast_neg]
+  exact round_product_down (-product)
+
+private def decode (outer : SI) (h : (outer.lo : ℚ) / denominator ≤
+    (outer.hi : ℚ) / denominator) : IntervalRat :=
+  ⟨(outer.lo : ℚ) / denominator, (outer.hi : ℚ) / denominator, h⟩
+
+private theorem Encloses.mulFull {a b : SI} {x y : IntervalRat}
+    (left : Encloses a x) (right : Encloses b y) :
+    Encloses (mulFull a b) (x.mul y) := by
+  let leftInterval := decode a (left.1.trans (x.le.trans left.2))
+  let rightInterval := decode b (right.1.trans (y.le.trans right.2))
+  have leftCovered : Covers leftInterval x := ⟨left.1, left.2⟩
+  have rightCovered : Covers rightInterval y := ⟨right.1, right.2⟩
+  have multiplied := leftCovered.mul rightCovered
+  constructor
+  · apply le_trans _ multiplied.lower
+    simp only [BinaryGrid.mulFull, imin_eq_min, leftInterval, rightInterval, IntervalRat.mul,
+      decode, IntervalRat.min4, div_mul_div_comm, ← pow_two, ← Int.cast_mul,
+      min_div_div_right (sq_nonneg (denominator : ℚ)), ← Int.cast_min]
+    exact round_product_down _
+  · apply le_trans multiplied.upper
+    simp only [BinaryGrid.mulFull, imax_eq_max, leftInterval, rightInterval, IntervalRat.mul,
+      decode, IntervalRat.max4, div_mul_div_comm, ← pow_two, ← Int.cast_mul,
+      max_div_div_right (sq_nonneg (denominator : ℚ)), ← Int.cast_max]
+    exact round_product_up _
+
+/-- Enclose a product with a nonnegative right operand using two endpoint products. -/
+def mulNonnegativeRight (left right : SI) : SI :=
+  let lower := left.lo * (if 0 ≤ left.lo then right.lo else right.hi)
+  let upper := left.hi * (if 0 ≤ left.hi then right.hi else right.lo)
+  ⟨lower / denominator, -((-upper) / denominator)⟩
+
+private theorem mulNonnegativeRight_eq (left right : SI)
+    (leftOrdered : left.lo ≤ left.hi) (rightOrdered : right.lo ≤ right.hi)
+    (nonnegative : 0 ≤ right.lo) :
+    mulNonnegativeRight left right = mulFull left right := by
+  have lower := mul_le_mul_of_nonneg_right leftOrdered nonnegative
+  have upper := mul_le_mul_of_nonneg_right leftOrdered (nonnegative.trans rightOrdered)
+  simp only [mulNonnegativeRight, mulFull, imin_eq_min, imax_eq_max,
+    lowerProduct_eq _ _ _ rightOrdered, upperProduct_eq _ _ _ rightOrdered,
+    min_eq_left (min_le_min lower upper), max_eq_right (max_le_max lower upper)]
+
+private theorem Encloses.ordered {a : SI} {x : IntervalRat}
+    (enclosed : Encloses a x) : a.lo ≤ a.hi := by
+  exact_mod_cast (div_le_div_iff_of_pos_right denominator_pos).1
+    (enclosed.1.trans (x.le.trans enclosed.2))
+
+/-- Enclose a product, using the two-product formula when either operand is nonnegative. -/
+def mul (left right : SI) : SI :=
+  if 0 ≤ right.lo then mulNonnegativeRight left right
+  else if 0 ≤ left.lo then mulNonnegativeRight right left
+  else mulFull left right
+
+private theorem mulFull_comm (left right : SI) :
+    mulFull left right = mulFull right left := by
+  simp only [mulFull, imin_eq_min, imax_eq_max]
+  congr 2 <;> ac_rfl
+
+private theorem Encloses.mul {a b : SI} {x y : IntervalRat}
+    (left : Encloses a x) (right : Encloses b y) :
+    Encloses (mul a b) (x.mul y) := by
+  unfold BinaryGrid.mul
+  split_ifs with rightNonnegative leftNonnegative
+  · rw [mulNonnegativeRight_eq _ _ left.ordered right.ordered rightNonnegative]
+    exact left.mulFull right
+  · rw [mulNonnegativeRight_eq _ _ right.ordered left.ordered leftNonnegative,
+      mulFull_comm]
+    exact left.mulFull right
+  · exact left.mulFull right
+
+/-- Scale by a nonnegative rational, rounding both endpoints outwards. -/
+def scaleNonnegative (value : ℚ) (interval : SI) : SI :=
+  SI.divn ⟨value.num * interval.lo, value.num * interval.hi⟩ (value.den : ℤ)
+
+private theorem Encloses.scaleNonnegative {value : ℚ} {outer : SI} {inner : IntervalRat}
+    (nonnegative : 0 ≤ value) (covered : Encloses outer inner) :
+    Encloses (scaleNonnegative value outer) ((singleton value).mul inner) := by
+  have fraction : (value.num : ℚ) / (value.den : ℚ) = value := by
+    rw [← Int.cast_natCast, Rat.intCast_div_eq_divInt, Rat.num_divInt_den]
+  have floor_bound (endpoint : ℤ) :
+      ((value.num * endpoint / (value.den : ℤ) : ℤ) : ℚ) ≤ value * (endpoint : ℚ) := by
+    rw [← Rat.floor_intCast_div_natCast, Int.cast_mul, mul_div_right_comm, fraction]
+    exact Int.floor_le _
+  have ceil_bound (endpoint : ℤ) :
+      value * (endpoint : ℚ) ≤ ((-((-(value.num * endpoint)) / (value.den : ℤ)) : ℤ) : ℚ) := by
+    simpa only [Int.cast_neg, Int.mul_neg, mul_neg, neg_neg] using
+      neg_le_neg (floor_bound (-endpoint))
+  have ordered := mul_le_mul_of_nonneg_left inner.le nonnegative
+  simp only [Encloses, BinaryGrid.scaleNonnegative, SI.divn, IntervalRat.mul,
+    IntervalRat.singleton,
+    IntervalRat.min4, IntervalRat.max4, min_eq_left ordered, max_eq_right ordered,
+    min_self, max_self]
+  constructor
+  · exact (div_le_div_of_nonneg_right (floor_bound _) denominator_pos.le).trans
+      (by rw [mul_div_assoc]; exact mul_le_mul_of_nonneg_left covered.1 nonnegative)
+  · refine le_trans (mul_le_mul_of_nonneg_left covered.2 nonnegative) ?_
+    rw [← mul_div_assoc]
+    exact div_le_div_of_nonneg_right (ceil_bound _) denominator_pos.le
+
+/-- Enclose a rational point on the binary grid. -/
+def point (value : ℚ) : SI := ofRat (singleton value)
+
+private theorem point_encloses (value : ℚ) :
+    Encloses (point value) (singleton value) :=
+  ofRat_encloses _
+
+/-- Evaluate an interval polynomial by Horner iteration in ascending coefficient order. -/
+def horner (coefficients : List SI) (input : SI) : SI :=
+  coefficients.foldr (fun coefficient value => SI.add coefficient (mul value input))
+    (point 0)
+
+private theorem horner_encloses (coefficients : List ℚ) {outer : SI}
+    {inner : IntervalRat} (covered : Encloses outer inner) :
+    Encloses (horner (coefficients.map point) outer)
+      (evalTaylorSeries coefficients inner) := by
+  induction coefficients with
+  | nil => exact point_encloses _
+  | cons coefficient rest ih =>
+    exact (point_encloses coefficient).add (ih.mul covered)
+
+/-- Outward-rounded even cosine coefficients, in ascending degree. -/
+def cosineCoefficients : List SI :=
+  [⟨1073741824, 1073741825⟩, ⟨-536870912, -536870911⟩, ⟨44739242, 44739243⟩,
+    ⟨-1491309, -1491308⟩, ⟨26630, 26631⟩, ⟨-296, -295⟩]
+
+/-- Outward-rounded coefficients of the sine polynomial after factoring out the input. -/
+def sineCoefficients : List SI :=
+  [⟨1073741824, 1073741825⟩, ⟨-178956971, -178956970⟩, ⟨8947848, 8947849⟩,
+    ⟨-213045, -213044⟩, ⟨2958, 2959⟩]
+
+private theorem cosineCoefficients_eq : cosineCoefficients =
+    FastIntervals.cosineEvenCoefficients.map point := by
+  decide +kernel
+
+private theorem sineCoefficients_eq : sineCoefficients =
+    FastIntervals.sineEvenCoefficients.map point := by
+  decide +kernel
+
+/-- Divisor for converting the eleventh power of a grid endpoint to a grid error radius. -/
+def remainderDenominator : ℤ := denominator ^ 10 * 39916800
+
+/-- Bound the Taylor remainder symmetrically using the upper grid endpoint. -/
+def remainder (upper : ℤ) : SI :=
+  let radius := upper ^ 11 / remainderDenominator + 1
+  ⟨-radius, radius⟩
+
+private theorem remainder_bound (upper : ℤ) :
+    ((upper : ℚ) / denominator) ^ 11 / 39916800 ≤
+      ((remainder upper).hi : ℚ) / denominator := by
+  have positive : 0 < remainderDenominator := by
+    norm_num [remainderDenominator, denominator]
+  have divided : (upper : ℚ) ^ 11 / (remainderDenominator : ℚ) ≤
+      ((remainder upper).hi : ℚ) := by
+    apply (div_le_iff₀ (by exact_mod_cast positive)).2
+    simp only [remainder]
+    exact_mod_cast (Int.lt_ediv_add_one_mul_self (upper ^ (11 : ℕ)) positive).le
+  calc
+    _ = ((upper : ℚ) ^ 11 / (remainderDenominator : ℚ)) / denominator := by
+      rw [div_pow, div_div, div_div]
+      simp only [remainderDenominator, Int.cast_mul, Int.cast_pow, Int.cast_ofNat]
+      rw [show (denominator : ℚ) ^ 11 = (denominator : ℚ) ^ 10 * denominator from pow_succ _ _]
+      rw [mul_right_comm ((denominator : ℚ) ^ 10) (denominator : ℚ) 39916800]
+    _ ≤ _ := div_le_div_of_nonneg_right divided denominator_pos.le
+
+private theorem remainder_encloses {input : SI} {interval : IntervalRat}
+    (enclosed : Encloses input interval) (nonnegative : 0 ≤ interval.lo) :
+    Encloses (remainder input.hi) (sinRemainderBoundComputable interval 10) := by
+  have upperNonnegative := nonnegative.trans interval.le
+  have maxAbs_eq : maxAbs interval = interval.hi := by
+    rw [maxAbs, abs_of_nonneg nonnegative, abs_of_nonneg upperNonnegative,
+      max_eq_right interval.le]
+  have factorial : ratFactorial 11 = 39916800 := by decide +kernel
+  have upper : (sinRemainderBoundComputable interval 10).hi ≤
+      ((remainder input.hi).hi : ℚ) / denominator := by
+    change maxAbs interval ^ 11 / ratFactorial 11 ≤ _
+    rw [maxAbs_eq, factorial]
+    exact (div_le_div_of_nonneg_right (pow_le_pow_left₀ upperNonnegative enclosed.2 11)
+      (by norm_num)).trans (remainder_bound _)
+  refine ⟨?_, upper⟩
+  change ((-(remainder input.hi).hi : ℤ) : ℚ) / denominator ≤
+    -(sinRemainderBoundComputable interval 10).hi
+  simpa only [Int.cast_neg, neg_div] using neg_le_neg upper
+
+/-- Enclose the depth-ten cosine and sine approximations on a positive interval. -/
+def trig (input : SI) : SI × SI :=
+  let square := mul input input
+  let remainder := remainder input.hi
+  (SI.add (horner cosineCoefficients square) remainder,
+    SI.add (mul (horner sineCoefficients square) input) remainder)
+
+private theorem trig_encloses {input : SI} {interval : IntervalRat}
+    (enclosed : Encloses input interval) (positive : 0 < interval.lo) :
+    Encloses (trig input).1 (cosComputable interval 10) ∧
+    Encloses (trig input).2 (sinComputable interval 10) := by
+  let square := enclosed.mul enclosed
+  let remainder := remainder_encloses enclosed positive.le
+  have cosineTaylor := horner_encloses FastIntervals.cosineEvenCoefficients square
+  have sineTaylor := horner_encloses FastIntervals.sineEvenCoefficients square
+  rw [← FastIntervals.cosineSparse_eq, ← FastIntervals.sineSparse_eq]
+  simp only [FastIntervals.cosineSparse, FastIntervals.sineSparse, ite_eq_left positive,
+    FastIntervals.multiplyForTaylor_eq_mul, FastIntervals.evalTaylor_eq_evalTaylorSeries,
+    trig, cosineCoefficients_eq, sineCoefficients_eq]
+  exact ⟨(cosineTaylor.add remainder).trans (covers_clip _),
+    ((sineTaylor.mul enclosed).add remainder).trans (covers_clip _)⟩
+
+private theorem Encloses.excludesZero {outer : SI} {inner : IntervalRat}
+    (enclosed : Encloses outer inner) (excluded : excludesZero outer = true) :
+    intervalExcludesZero inner = true := by
+  simp only [FixedPointResiduals.excludesZero, intervalExcludesZero,
+    decide_eq_true_eq] at excluded ⊢
+  rcases excluded with negative | positive
+  · exact Or.inl (enclosed.2.trans_lt (div_neg_of_neg_of_pos (by exact_mod_cast negative)
+      denominator_pos))
+  · exact Or.inr ((div_pos (by exact_mod_cast positive) denominator_pos).trans_le enclosed.1)
+
+/-- Check both residuals on the coarse grid when both angles are positive. -/
+def rejects (cell : AngleCell) : Bool :=
+  let phi := ofRat cell.phiI
+  let theta := ofRat cell.thetaI
+  if 0 < phi.lo ∧ 0 < theta.lo then
+    let phiTrig := trig phi
+    let thetaTrig := trig theta
+    let bounds := residualsFromGrid point (ofRat kernelPiInterval) scaleNonnegative
+      mul phi theta
+      phiTrig.1 phiTrig.2 thetaTrig.1 thetaTrig.2
+    excludesZero bounds.1 || excludesZero bounds.2
+  else false
+
+private theorem rejected_of_check (cell : AngleCell) (checked : rejects cell = true) :
+    cell.rejected = true := by
+  simp only [rejects] at checked
+  split at checked
+  next positive =>
+    let phi := ofRat_encloses cell.phiI
+    let theta := ofRat_encloses cell.thetaI
+    have positiveAngle {outer : SI} {inner : IntervalRat} (covered : Encloses outer inner)
+        (positiveGrid : 0 < outer.lo) : 0 < inner.lo :=
+      (div_pos (by exact_mod_cast positiveGrid) denominator_pos).trans_le covered.1
+    have phiTrig := trig_encloses phi (positiveAngle phi positive.1)
+    have thetaTrig := trig_encloses theta (positiveAngle theta positive.2)
+    have covered := residualsFromGrid_encloses point (ofRat kernelPiInterval)
+      scaleNonnegative mul point_encloses (ofRat_encloses _) Encloses.scaleNonnegative
+      Encloses.add Encloses.neg
+      Encloses.mul phi theta phiTrig.1 phiTrig.2 thetaTrig.1 thetaTrig.2
+    have original : FastIntervals.rejectWith IntervalRat.mul cell
+        (cosComputable cell.phiI 10) (sinComputable cell.phiI 10)
+        (cosComputable cell.thetaI 10) (sinComputable cell.thetaI 10) =
+        cell.rejected := rfl
+    rw [← original]
+    simp only [Bool.or_eq_true] at checked
+    simp only [FastIntervals.rejectWith, Bool.or_eq_true]
+    exact checked.imp covered.1.excludesZero covered.2.excludesZero
+  next => cases checked
+
+/-- Decide rejection on a binary grid first, using the finer evaluator when the sign is
+inconclusive. -/
+@[instance_reducible] def decidableRejected (cell : AngleCell) :
+    Decidable (cell.rejected = true) :=
+  if checked : rejects cell = true then
+    isTrue (by exact rejected_of_check cell checked)
+  else decidableRejectedFast cell
+
+/-! ## Binary grid arithmetic for kernel replay -/
+
+namespace ShiftedGrid
+
+/-- Test whether an integer is nonnegative by inspecting its constructor. -/
+def nonnegative : Int → Bool
+  | .ofNat _ => true
+  | .negSucc _ => false
+
+private theorem nonnegative_spec (value : Int) : nonnegative value = true ↔ 0 ≤ value := by
+  cases value <;> simp [nonnegative]
+
+/-- Test strict positivity without subtracting the two sides of a comparison. -/
+def positive : Int → Bool
+  | .ofNat n => n != 0
+  | .negSucc _ => false
+
+private theorem positive_spec (value : Int) : positive value = true ↔ 0 < value := by
+  cases value <;> simp [positive, Nat.pos_iff_ne_zero]
+
+-- Comparing the magnitudes directly avoids constructing an integer difference in the kernel.
+/-- Compare signed endpoints by comparing their natural magnitudes. -/
+def endpointLE : Int → Int → Bool
+  | .ofNat a, .ofNat b => Nat.ble a b
+  | .negSucc a, .negSucc b => Nat.ble b a
+  | .negSucc _, .ofNat _ => true
+  | .ofNat _, .negSucc _ => false
+
+private theorem endpointLE_spec (a b : Int) : endpointLE a b = true ↔ a ≤ b := by
+  cases a <;> cases b <;> simp [endpointLE] <;> omega
+
+/-- Select the lower of two endpoints for a product enclosure. -/
+def lowerEndpoint (a b : ℤ) : ℤ := bif endpointLE a b then a else b
+
+/-- Select the higher of two endpoints for a product enclosure. -/
+def upperEndpoint (a b : ℤ) : ℤ := bif endpointLE a b then b else a
+
+private theorem lowerEndpoint_eq (a b : ℤ) : lowerEndpoint a b = SI.imin a b := by
+  simp only [lowerEndpoint, SI.imin, Bool.cond_eq_ite, endpointLE_spec]
+
+private theorem upperEndpoint_eq (a b : ℤ) : upperEndpoint a b = SI.imax a b := by
+  simp only [upperEndpoint, SI.imax, Bool.cond_eq_ite, endpointLE_spec]
+
+/-- Round a product down at its lower endpoint and up at its upper endpoint. -/
+def round (lo hi : ℤ) : SI := ⟨lo >>> (30 : Nat), -((-hi) >>> (30 : Nat))⟩
+
+private theorem shift_eq (value : ℤ) : value >>> (30 : Nat) = value / denominator := by
+  rw [Int.shiftRight_eq_div_pow]
+  rfl
+
+/-- Multiply on the binary grid when the right interval is nonnegative. -/
+def mulRight (left right : SI) : SI :=
+  round
+    (left.lo * (bif nonnegative left.lo then right.lo else right.hi))
+    (left.hi * (bif nonnegative left.hi then right.hi else right.lo))
+
+private theorem mulRight_eq (left right : SI) :
+    mulRight left right = mulNonnegativeRight left right := by
+  simp only [mulRight, round, shift_eq, mulNonnegativeRight, Bool.cond_eq_ite, nonnegative_spec]
+
+private theorem mulRight_lower_nonnegative {left right : SI}
+    (leftNonneg : 0 ≤ left.lo) (rightNonneg : 0 ≤ right.lo) : 0 ≤ (mulRight left right).lo := by
+  rw [mulRight_eq]
+  change 0 ≤ left.lo * (if 0 ≤ left.lo then right.lo else right.hi) / denominator
+  rw [ite_eq_left leftNonneg]
+  exact Int.ediv_nonneg (mul_nonneg leftNonneg rightNonneg) (by decide)
+
+/-- Multiply on the binary grid with shifts for outward rounding. -/
+def mul (left right : SI) : SI :=
+  bif nonnegative right.lo then mulRight left right
+  else bif nonnegative left.lo then mulRight right left
+  else
+    let ll := left.lo * right.lo
+    let lh := left.lo * right.hi
+    let hl := left.hi * right.lo
+    let hh := left.hi * right.hi
+    round (lowerEndpoint (lowerEndpoint ll lh) (lowerEndpoint hl hh))
+      (upperEndpoint (upperEndpoint ll lh) (upperEndpoint hl hh))
+
+private theorem mul_eq (left right : SI) : mul left right = BinaryGrid.mul left right := by
+  simp only [mul, BinaryGrid.mul, Bool.cond_eq_ite, nonnegative_spec, mulRight_eq,
+    round, lowerEndpoint_eq, upperEndpoint_eq, shift_eq, mulFull]
+
+/-- Evaluate a polynomial using the two-product rule for a nonnegative input. -/
+def horner (coefficients : List SI) (input : SI) : SI :=
+  coefficients.foldr (fun coefficient value => SI.add coefficient (mulRight value input))
+    (point 0)
+
+private theorem mulRight_eq_mul (left right : SI) (nonnegative : 0 ≤ right.lo) :
+    mulRight left right = BinaryGrid.mul left right := by
+  rw [mulRight_eq, BinaryGrid.mul, ite_eq_left nonnegative]
+
+private theorem horner_eq (coefficients : List SI) (input : SI) (nonnegative : 0 ≤ input.lo) :
+    horner coefficients input = BinaryGrid.horner coefficients input := by
+  induction coefficients with
+  | nil => rfl
+  | cons coefficient tail ih =>
+    change SI.add coefficient (mulRight (horner tail input) input) =
+      SI.add coefficient (BinaryGrid.mul (BinaryGrid.horner tail input) input)
+    rw [ih, mulRight_eq_mul _ _ nonnegative]
+
+/-- The upper endpoint of the Taylor error enclosure.
+For nonnegative upper endpoints through `796018440` (about 0.74135 radians),
+the scaled eleventh-power term rounds down to zero. -/
+def radius (upper : ℤ) : ℤ :=
+  bif endpointLE upper 796018440 then 1 else (remainder upper).hi
+
+private theorem radius_eq (upper : ℤ) (nonnegative : 0 ≤ upper) :
+    radius upper = (remainder upper).hi := by
+  simp only [radius, Bool.cond_eq_ite, endpointLE_spec]
+  split
+  next bounded =>
+    have positive : 0 < remainderDenominator := by decide
+    have upperBound : upper ^ 11 / remainderDenominator ≤ 0 :=
+      (Int.ediv_le_ediv positive (pow_le_pow_left₀ nonnegative bounded 11)).trans
+        (by decide +kernel)
+    have lowerBound : 0 ≤ upper ^ 11 / remainderDenominator :=
+      Int.ediv_nonneg (pow_nonneg nonnegative _) positive.le
+    change 1 = upper ^ 11 / remainderDenominator + 1
+    rw [le_antisymm upperBound lowerBound, zero_add]
+  next => rfl
+
+/-- Replay the binary-grid Taylor enclosure for an ordered nonnegative argument. -/
+def trig (input : SI) : SI × SI :=
+  let square := mulRight input input
+  let radius := radius input.hi
+  let error : SI := ⟨-radius, radius⟩
+  (SI.add (horner cosineCoefficients square) error,
+    SI.add (mulRight (horner sineCoefficients square) input) error)
+
+private theorem trig_eq (input : SI) (nonnegative : 0 ≤ input.lo)
+    (ordered : input.lo ≤ input.hi) : trig input = BinaryGrid.trig input := by
+  have squareNonnegative := mulRight_lower_nonnegative nonnegative nonnegative
+  unfold trig BinaryGrid.trig
+  dsimp only
+  rw [horner_eq _ _ squareNonnegative, horner_eq _ _ squareNonnegative,
+    mulRight_eq_mul _ _ nonnegative, mulRight_eq_mul _ _ nonnegative,
+    radius_eq _ (nonnegative.trans ordered)]
+  rfl
+
+/-- Scale the interval on the binary grid, using shifts for the two dyadic fractions
+in the residual formulas. -/
+def scale (value : ℚ) (interval : SI) : SI :=
+  let lo := value.num * interval.lo
+  let hi := value.num * interval.hi
+  match value.den with
+  | 1 => ⟨lo, hi⟩
+  | 2 => ⟨lo >>> (1 : Nat), -((-hi) >>> (1 : Nat))⟩
+  | 4 => ⟨lo >>> (2 : Nat), -((-hi) >>> (2 : Nat))⟩
+  | _ => scaleNonnegative value interval
+
+private theorem scale_eq (value : ℚ) (interval : SI) :
+    scale value interval = scaleNonnegative value interval := by
+  unfold scale
+  dsimp only
+  split
+  next eq =>
+    simp [scaleNonnegative, SI.divn, eq]
+  next eq =>
+    simp [Int.shiftRight_eq_div_pow, scaleNonnegative, SI.divn, eq]
+  next eq =>
+    simp [Int.shiftRight_eq_div_pow, scaleNonnegative, SI.divn, eq]
+  next => rfl
+
+/-- Test whether the interval lies strictly on one side of zero. -/
+def separated (interval : SI) : Bool :=
+  !nonnegative interval.hi || positive interval.lo
+
+private theorem separated_eq (interval : SI) : separated interval = excludesZero interval := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [separated, excludesZero, Bool.or_eq_true, Bool.not_eq_true',
+    ← Bool.not_eq_true, nonnegative_spec, not_le, positive_spec, decide_eq_true_eq]
+
+/-- Compute the binary-grid rejection check using the specialized operations. -/
+def rejects (cell : AngleCell) : Bool :=
+  let phi := ofRat cell.phiI
+  let theta := ofRat cell.thetaI
+  bif positive phi.lo && positive theta.lo then
+    let phiTrig := trig phi
+    let thetaTrig := trig theta
+    let bounds := residualsFromGrid point (ofRat kernelPiInterval) scale
+      mul phi theta phiTrig.1 phiTrig.2 thetaTrig.1 thetaTrig.2
+    separated bounds.1 || separated bounds.2
+  else false
+
+private theorem rejects_eq (cell : AngleCell) : rejects cell = BinaryGrid.rejects cell := by
+  unfold rejects BinaryGrid.rejects
+  simp only [Bool.cond_eq_ite, Bool.and_eq_true, positive_spec]
+  split
+  next positive =>
+    have mulFunction : mul = BinaryGrid.mul := funext fun a => funext (mul_eq a)
+    have scaleFunction : scale = scaleNonnegative := funext fun a => funext (scale_eq a)
+    simp only [trig_eq _ positive.1.le (ofRat_encloses _).ordered,
+      trig_eq _ positive.2.le (ofRat_encloses _).ordered, scaleFunction, mulFunction,
+      separated_eq]
+  next => rfl
+
+/-- Decide closed rejections with the exact binary-grid check and its existing finer fallback. -/
+@[instance_reducible] def decidableRejected (cell : AngleCell) :
+    Decidable (cell.rejected = true) :=
+  if checked : rejects cell = true then
+    isTrue (by exact BinaryGrid.rejected_of_check cell (rejects_eq cell ▸ checked))
+  else decidableRejectedFast cell
+
+end ShiftedGrid
+
+end BinaryGrid
+
+end GerverSofa.PartE.FixedPointResiduals
